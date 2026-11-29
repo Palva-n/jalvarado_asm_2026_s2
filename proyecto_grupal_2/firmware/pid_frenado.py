@@ -3,7 +3,7 @@
 #
 # Dos modos de prueba, con la MISMA referencia (rampa decreciente):
 #   - Boton GP17 -> lazo cerrado (PID)
-#   - Boton GP18 -> lazo abierto (accion calculada de antemano, sin mirar w)
+#   - Boton GP18 -> lazo abierto con ACCION FIJA (un solo angulo constante, sin mirar w)
 # Cada corrida se imprime en CSV y se guarda en corridas.csv dentro de la Pico.
 #
 # Idea general:
@@ -21,6 +21,7 @@ from machine import Pin, PWM, Timer
 import machine
 import time
 import array
+import gc
 
 # ------------------------------------------------------------------
 # 1. Parametros (ajustar con los datos reales de la planta)
@@ -32,7 +33,7 @@ RANURAS = 20                # ranuras del disco del encoder
 PERIODO_MIN_US = 2000       # pulsos mas cortos que esto se toman como rebote
                             # (la prueba de rebotes dio 0 rebotes y el intervalo real
                             #  mas corto fue 8.5 ms al 100 %, asi que 2 ms es seguro)
-N_PERIODOS = 5              # se usa la MEDIANA de los ultimos 5 periodos
+N_PERIODOS = 6              # se usan los ultimos 6 periodos (numero PAR, ver leer_velocidad)
 TIMEOUT_US = 200_000        # sin pulsos en 200 ms -> disco detenido
 
 # Ganancias del PID
@@ -44,38 +45,102 @@ TIMEOUT_US = 200_000        # sin pulsos en 200 ms -> disco detenido
 #   KP = tau / (|K| * (tau_c + L)) = 0.054 / (0.7 * 0.4) = 0.19 -> 0.2
 #   KI = KP / tau = 0.2 / 0.054 = 3.7 -> 3.6
 #   Margen de fase ~55 grados con L = 0.2 s (antes ~20)
-KP = 0.2
-KI = 3.6
-KD = 0.0                    # con L > tau la D casi solo amplifica la oscilacion mecanica
+#   Con carton: IAE 6.24 (PID) vs 9.65 (lazo abierto) a 40 %.
+# 3a version (28/11, zapata de GOMA). Escalon de 20 grados, promedio de 8 reps:
+#   K = -0.314 (rad/s)/grado, tau = 0.100 s, L = 0.090 s (RMSE validacion 0.81)
+#   Con el carton el retardo REAL del lazo fue ~2 veces el del escalon, asi que
+#   se disena para L = 0.2 s (tau_c = L), igual que la version que funciono:
+#   KP = tau / (|K| * (tau_c + L)) = 0.1 / (0.314 * 0.4) = 0.80
+#   KI = KP / tau = 0.80 / 0.1 = 8.0
+#   Margen de fase: 76 grados si L = 0.09 s, 60 grados si L = 0.2 s
+#
+# !! 28/11 en la noche se descubrio que el sensor CONTABA DE MAS (rebote del LM393
+#    sin histeresis: ~1.9 pulsos por ranura). Se arreglo con un capacitor de 100 nF
+#    entre D0 y GND. Todo lo anterior se midio con velocidades ~1.9 veces infladas.
+#
+# 4a version (29/11, sensor arreglado, brazo del servo reubicado, espuma).
+#   Escalon u: 35 -> 55 grados (con contacto en -20), promedio de 8 repeticiones:
+#   K = -0.116 (rad/s)/grado, tau = 0.076 s, L = 0.210 s (RMSE validacion 0.32)
+#   Ahora L > tau. El retardo coincide con lo esperado: filtro de velocidad
+#   (~3 periodos de ranura de ~45 ms) + movimiento del servo + Ts/2.
+#   La calibracion estatica muestra que la pendiente CRECE con el angulo (hasta ~2.5
+#   veces mas cerca de -85), asi que se usa tau_c = 2 L para tener margen:
+#   KP = tau / (|K| * (tau_c + L)) = 0.076 / (0.116 * 0.63) = 1.04 -> 1.0
+#   KI = KP / tau = 1.0 / 0.076 = 13.2 -> 13
+#   Margen de fase 70 grados (GM 4.5) con el K del escalon; 50 grados (GM 2.2)
+#   si la pendiente se duplica.
+#   RESULTADO (corridas_d5): el PI seguia la rampa con ~2.5 rad/s de atraso al
+#   inicio y la prealimentacion oscilaba al final. Causa: la curva del freno es
+#   3 veces mas plana cerca del contacto (0.04 rad/s por grado) que al final
+#   (0.13): con una sola ganancia el lazo era lento al inicio y nervioso al final.
+#
+# 5a version (29/11): LINEALIZACION del actuador. El PI ya no calcula grados:
+#   calcula v = cuanta velocidad quitar (rad/s). La tabla de calibracion convierte
+#   v en grados (inversa de la curva estatica). Visto desde el PI, la planta queda
+#   con ganancia casi constante en todo el recorrido:
+#     K_lin = K_dinamico / pendiente_estatica = 0.116 / 0.0925 = 1.25 (rad/s)/(rad/s)
+#   (pendiente estatica entre -55 y -75 grados, el mismo tramo del escalon)
+#   SIMC con tau = 0.076 s, L = 0.21 s, tau_c = L:
+#     KP = tau / (K_lin * (tau_c + L)) = 0.076 / (1.25 * 0.42) = 0.145 -> 0.15
+#     KI = KP / tau = 0.15 / 0.076 = 2.0
+#   Margen de fase 60 grados, margen de ganancia 3.
+KP = 0.15
+KI = 2.0
+# Estudio de KD (requisito 2.5 del enunciado: demostrar el estudio de los 3 terminos).
+#   Valor teorico IMC para FOPDT: Td = tau*L / (2*tau + L) = 0.076*0.21 / 0.362 = 0.044 s
+#   En corridas_d5 (PI sin linealizar, KP = 1.0): KD = 0, 0.044 y 0.13 dieron el
+#   mismo IAE (diferencias < 1 %): la D no aporta. Con la version linealizada el
+#   valor equivalente seria KD = 0.15 * 0.044 = 0.0066.
+KD = 0.0
 ALFA_D = 0.7                # filtro pasa bajas del termino derivativo (0..1)
 
 # Accion de control u = grados de servo por encima del punto de contacto
 U_MIN = 0.0                 # freno apenas tocando (no puede "acelerar")
-U_MAX = 25.0                # recorrido maximo del freno (grados mas alla del contacto)
-                            # -45 - 25 = -70 grados (~62 % de reduccion). NO pasar de -75:
-                            # con la zapata de carton el disco se traba en -85
+U_MAX = 75.0                # recorrido maximo del freno (grados mas alla del contacto)
+                            # -10 - 75 = -85 grados (~64 % de reduccion). El servo no puede
+                            # pasar de -90 (pulso de 500 us, tope de mover_servo)
 
-# Lazo abierto: se usa la calibracion ESTATICA con zapata de carton
-# (w = 17.58 - 0.451 u, al 40 %, R^2 = 0.974, entre -45 y -75 grados)
-# para calcular cuanto freno hace falta para cada valor de la referencia
-K_ESTATICA = 0.451          # (rad/s) que baja la velocidad por cada grado de u
+# Calibracion ESTATICA (29/11, sensor arreglado, PWM 40 %, w libre = 9.51 rad/s).
+# La curva NO es una recta (la pendiente crece con el angulo), asi que se guarda
+# como TABLA y se interpola. Para cada u (grados pasado ANG_CONTACTO = -10):
+#   fraccion = w / w_libre
+# Se usa para:
+#   - LAZO ABIERTO (boton GP18): ACCION FIJA, como pide el enunciado (2.6a). Se aplica
+#     desde el inicio un solo angulo constante, el que segun la tabla deja el disco
+#     en w_final
+#   - Prealimentacion del PID (opcional): la accion que corresponde a cada w_ref
+# A 50 % de PWM se supone que la FRACCION es la misma (no se calibro aparte).
+TABLA_U = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75]
+TABLA_FRACCION = [1.000, 0.980, 0.958, 0.936, 0.917, 0.893, 0.876, 0.857,
+                  0.829, 0.798, 0.761, 0.722, 0.674, 0.604, 0.522, 0.362]
+# Tabla a PWM 50 % (calibracion 29/11, w libre = 11.81 rad/s). Con la tabla de 40 %
+# el lazo abierto quedaba en 9.5 rad/s en vez de 7.7 (corridas_d5): a 50 % el motor
+# tiene mas par y la misma zapata quita una FRACCION menor de la velocidad.
+# La medicion tuvo dos puntos que subian en vez de bajar (-30 y -50 grados, ruido),
+# asi que se hizo monotona (promediando los puntos vecinos que no cumplian) para
+# poder interpolar.
+TABLA_FRACCION_50 = [1.000, 0.994, 0.988, 0.952, 0.950, 0.932, 0.919, 0.917,
+                     0.915, 0.913, 0.907, 0.877, 0.831, 0.757, 0.674, 0.530]
 
 # Prealimentacion (opcional) en el PID: el PID suma la MISMA accion del lazo abierto
 # y solo corrige lo que falta. Con False es un PID puro.
-USAR_PREALIMENTACION = False
+USAR_PREALIMENTACION = True
 
 ANG_LIBRE = 0               # angulo del servo con la zapata separada
-ANG_CONTACTO = -45          # inicio del frenado fuerte (calibracion 27/11, zapata de carton)
+ANG_CONTACTO = -10          # ultimo angulo SIN efecto de freno (calibracion 29/11);
+                            # en -20 ya frena ~5 %, por eso u = 0 se pone en -10
                             # En este montaje el freno aprieta con angulos NEGATIVOS:
                             # angulo del servo = ANG_CONTACTO - u
 
-MOTOR_DUTY = 26214          # PWM fijo del motor: 40 % de 65535 (igual que la calibracion)
+MOTOR_DUTY = 32768  #26214 32768         # PWM fijo del motor: 40 % de 65535 (igual que la calibracion)
 T_ACELERAR_MS = 3000        # tiempo para llegar a velocidad estable
 
-DECEL_REF = 3.0             # pendiente de la rampa (rad/s^2); al 40 % el motor va a ~18 rad/s
+DECEL_REF = 1.5             # pendiente de la rampa (rad/s^2); al 40 % el motor va a ~9.5 rad/s
+                            # (medido con el sensor arreglado): la rampa dura ~2.2 s
 W_FINAL_FRAC = 0.65         # la rampa baja hasta 65 % de la velocidad inicial
                             # (el freno logra ~50 % de reduccion como maximo; se deja margen)
-T_FINAL_MS = 1500           # tiempo sosteniendo la velocidad final antes de terminar
+T_FINAL_MS = 3000           # tiempo sosteniendo la velocidad final antes de terminar
+                            # (con 1.5 s el PI no alcanzaba a asentarse, corridas_d5)
 
 # Proteccion: con el motor encendido, el disco NO debe quedar trabado
 # (el motor consume ~1 A trabado y el L9110 da 800 mA continuos)
@@ -163,13 +228,42 @@ def leer_velocidad():
     if n == 0 or time.ticks_diff(time.ticks_us(), t) > TIMEOUT_US:
         return 0.0
 
-    # Mediana de los periodos validos: si se pierde una ranura (un periodo
-    # del doble), la mediana la ignora; un promedio si se veria afectado
-    validos = sorted(copia[:n]) if n < N_PERIODOS else sorted(copia)
-    p = validos[len(validos) // 2]
+    # Diagnostico del 28/11 (diagnostico_sensor.py, PWM 40 %):
+    #   - ~12 % de los periodos salen del DOBLE: el sensor no ve algunas ranuras
+    #     (llegan ~18.4 pulsos por vuelta en vez de 20). Si 3 de 5 periodos salian
+    #     dobles, la mediana tambien salia doble y la velocidad caia a la MITAD.
+    #   - Los periodos normales ALTERNAN 1.0 / 0.9 (ranuras de ancho desigual):
+    #     de ahi el ruido de +/- 1 rad/s entre muestras.
+    # Solucion: contar cuantas ranuras abarca cada periodo y promediar.
+    if n < N_PERIODOS:
+        validos = copia[:n]
+    else:
+        validos = copia
 
-    # Una ranura = 2*pi/RANURAS radianes, recorrida en p microsegundos
-    return (2 * 3.14159265 / RANURAS) / (p * 1e-6)
+    # Periodo de referencia de UNA ranura: el segundo mas corto de la ventana
+    # (el mas corto podria ser un pulso extra; los periodos dobles son los largos)
+    ordenados = sorted(validos)
+    if len(ordenados) >= 2:
+        p_ref = ordenados[1]
+    else:
+        p_ref = ordenados[0]
+
+    # Cada periodo abarca k ranuras: 1 si es normal, 2 si se perdio una, etc.
+    ranuras = 0
+    tiempo_us = 0
+    for p in validos:
+        k = int(p / p_ref + 0.5)          # redondeo al entero mas cercano
+        if k < 1:
+            k = 1
+        if k > 3:
+            k = 3                         # mas de 2 ranuras perdidas: se limita
+        ranuras = ranuras + k
+        tiempo_us = tiempo_us + p
+
+    # Velocidad = angulo recorrido / tiempo. Con 6 periodos (numero par) la
+    # alternancia 1.0 / 0.9 entre ranuras se cancela en el promedio
+    angulo = ranuras * 2 * 3.14159265 / RANURAS
+    return angulo / (tiempo_us * 1e-6)
 
 
 def reiniciar_sensor():
@@ -199,6 +293,7 @@ timer = Timer(period=TS_MS, mode=Timer.PERIODIC, callback=isr_timer)
 # 5. PID discreto con anti-windup
 # ------------------------------------------------------------------
 integral = 0.0
+v_max = 0.0                  # se calcula al empezar cada frenado
 derivada = 0.0
 w_anterior = 0.0
 
@@ -210,7 +305,9 @@ def reiniciar_pid():
     w_anterior = 0.0
 
 
-def pid(w_ref, w, u_ff):
+def pid(w_ref, w, v_ff):
+    # Devuelve v = velocidad que hay que QUITAR (rad/s), no grados.
+    # La conversion a grados la hace la tabla (accion_calibrada).
     global integral, derivada, w_anterior
 
     # Error: positivo si el disco va MAS rapido que la referencia
@@ -228,27 +325,28 @@ def pid(w_ref, w, u_ff):
     w_anterior = w
 
     # Salida tentativa con la integral actual
-    u = u_ff + P + integral + D       # u_ff = 0 si no se usa prealimentacion
+    v = v_ff + P + integral + D       # v_ff = 0 si no se usa prealimentacion
 
-    # Saturacion: el freno solo puede frenar, y tiene un recorrido maximo
-    if u > U_MAX:
-        u_sat = U_MAX
-    elif u < U_MIN:
-        u_sat = U_MIN
+    # Saturacion: no se puede quitar velocidad negativa (el freno no acelera)
+    # ni mas de lo que da el recorrido maximo del servo (v_max)
+    if v > v_max:
+        v_sat = v_max
+    elif v < 0.0:
+        v_sat = 0.0
     else:
-        u_sat = u
+        v_sat = v
 
     # Anti-windup (integracion condicional):
     # solo se integra si no estamos saturados, o si el error
     # ayuda a salir de la saturacion
-    if u == u_sat:
+    if v == v_sat:
         integral = integral + KI * TS * error
-    elif u > U_MAX and error < 0:
+    elif v > v_max and error < 0:
         integral = integral + KI * TS * error
-    elif u < U_MIN and error > 0:
+    elif v < 0.0 and error > 0:
         integral = integral + KI * TS * error
 
-    return error, u_sat
+    return error, v_sat
 
 
 # ------------------------------------------------------------------
@@ -274,14 +372,31 @@ def terminar_prueba():
     mover_servo(ANG_LIBRE)
 
 
-def lazo_abierto(w_ref):
-    # Accion fija calculada de antemano: NO usa la velocidad medida.
-    # Para bajar de w_inicial a w_ref hacen falta (w_inicial - w_ref) / K_ESTATICA grados
-    u = (w_inicial - w_ref) / K_ESTATICA
+def accion_calibrada(w_ref):
+    # Accion calculada con la tabla de calibracion, NO usa la velocidad medida.
+    # - Con w_ref = w_final da la accion FIJA del lazo abierto
+    # - Con la rampa w_ref(t) da la prealimentacion del PID
+    fraccion = w_ref / w_inicial          # que fraccion de la velocidad libre se quiere
+    tabla = TABLA_FRACCION
+    if MOTOR_DUTY > 30000 and TABLA_FRACCION_50 is not None:
+        tabla = TABLA_FRACCION_50
+
+    if fraccion >= tabla[0]:
+        return U_MIN                      # no hace falta frenar
+    ultimo = len(TABLA_U) - 1
+    if fraccion <= tabla[ultimo]:
+        return U_MAX                      # mas freno del que permite el recorrido
+
+    # Buscar el tramo de la tabla donde cae la fraccion e interpolar en linea recta
+    i = 0
+    while tabla[i + 1] > fraccion:
+        i = i + 1
+    f1, f2 = tabla[i], tabla[i + 1]
+    u1, u2 = TABLA_U[i], TABLA_U[i + 1]
+    u = u1 + (u2 - u1) * (f1 - fraccion) / (f1 - f2)
+
     if u > U_MAX:
         u = U_MAX
-    if u < U_MIN:
-        u = U_MIN
     return u
 
 
@@ -300,12 +415,24 @@ def contar_corridas():
 
 def guardar_corrida(final):
     # Se escribe al FINAL de la prueba (escribir en flash es lento y no debe
-    # hacerse dentro del ciclo de control)
-    with open(ARCHIVO, "a") as f:
-        for linea in lineas:
-            f.write(linea + "\n")
-        f.write("# fin " + final + "\n")
-    print("# fin", final, "- corrida", corrida, "guardada en", ARCHIVO)
+    # hacerse dentro del ciclo de control).
+    # Los datos estan en los arreglos fijos reg_*; cada linea de texto se arma
+    # justo antes de escribirla y se libera enseguida (no se guarda una lista
+    # de cientos de textos, que fue lo que lleno la RAM: MemoryError).
+    gc.collect()
+    try:
+        with open(ARCHIVO, "a") as f:
+            f.write(encabezado + "\n")
+            for i in range(n_reg):
+                f.write("{:.3f},{:.2f},{:.2f},{:.2f},{:.2f}\n".format(
+                    reg_t[i], reg_ref[i], reg_w[i], reg_e[i], reg_u[i]))
+            f.write("# fin " + final + "\n")
+        print("# fin", final, "- corrida", corrida, "guardada en", ARCHIVO)
+    except (MemoryError, OSError) as err:
+        # Si falla, el programa NO se cae: los datos igual salieron por la terminal
+        print("# ERROR al guardar la corrida", corrida, ":", err)
+        print("# (copie las lineas de la terminal; memoria libre:", gc.mem_free(), "bytes)")
+    gc.collect()
 
 
 # ------------------------------------------------------------------
@@ -340,7 +467,17 @@ modo = "PID"                 # "PID" o "LA" (lazo abierto)
 print("# Botones al arrancar: GP17 (PID) =", boton_pid.value(), "| GP18 (LA) =", boton_la.value(),
       "(sueltos deben dar", BOTON_SUELTO, ")")
 corrida = contar_corridas()
-lineas = []                  # lineas CSV de la corrida actual
+# Registro de la corrida en arreglos de tamano FIJO, reservados una sola vez al
+# arrancar (5 x 760 floats = 15 kB). Asi la RAM usada no crece ni se fragmenta
+# de una corrida a otra.
+N_MAX = T_MAX_PRUEBA_MS // TS_MS + 10
+reg_t = array.array("f", [0.0] * N_MAX)
+reg_ref = array.array("f", [0.0] * N_MAX)
+reg_w = array.array("f", [0.0] * N_MAX)
+reg_e = array.array("f", [0.0] * N_MAX)
+reg_u = array.array("f", [0.0] * N_MAX)
+n_reg = 0                    # muestras guardadas en la corrida actual
+encabezado = ""
 
 # El try/finally garantiza que, pase lo que pase (Stop en Thonny, un error,
 # un reinicio por software), el motor se apaga y el freno se suelta.
@@ -413,6 +550,12 @@ try:
                 w_anterior = w
                 w_inicial = w                # la referencia arranca donde esta el disco
                 w_final = W_FINAL_FRAC * w_inicial
+                u_fijo = accion_calibrada(w_final)   # accion del lazo abierto (constante)
+                # Maximo de velocidad que puede quitar el freno (u = U_MAX en la tabla)
+                if MOTOR_DUTY > 30000 and TABLA_FRACCION_50 is not None:
+                    v_max = w_inicial * (1 - TABLA_FRACCION_50[-1])
+                else:
+                    v_max = w_inicial * (1 - TABLA_FRACCION[-1])
                 t_ultimo_giro = time.ticks_ms()
 
                 # Encabezado de la corrida (el script de la PC separa las corridas con esto)
@@ -422,10 +565,11 @@ try:
                     modo_txt = "PIDFF"
                 else:
                     modo_txt = modo
-                encabezado = "# corrida {} modo={} duty={} w0={:.2f} kp={} ki={}".format(
-                    corrida, modo_txt, MOTOR_DUTY, w_inicial, KP, KI)
+                encabezado = "# corrida {} modo={} duty={} w0={:.2f} kp={} ki={} kd={} umax={}".format(
+                    corrida, modo_txt, MOTOR_DUTY, w_inicial, KP, KI, KD, U_MAX)
                 print(encabezado)
-                lineas = [encabezado]
+                n_reg = 0                        # se empieza a llenar desde cero
+                gc.collect()                     # se limpia la RAM ANTES de frenar
 
                 estado = FRENA
                 t_inicio_estado = time.ticks_ms()
@@ -439,19 +583,26 @@ try:
 
             if modo == "PID":
                 if USAR_PREALIMENTACION:
-                    u_ff = lazo_abierto(w_ref)
+                    v_ff = w_inicial - w_ref     # velocidad a quitar segun la rampa
                 else:
-                    u_ff = 0.0
-                error, u = pid(w_ref, w, u_ff)
+                    v_ff = 0.0
+                error, v = pid(w_ref, w, v_ff)
+                u = accion_calibrada(w_inicial - v)   # tabla: rad/s a quitar -> grados
             else:
                 error = w - w_ref                # solo se registra, NO se usa
-                u = lazo_abierto(w_ref)
+                u = u_fijo                       # ACCION FIJA durante toda la prueba
             mover_servo(ANG_CONTACTO - u)       # negativo: mas u = mas freno
 
             # Registro en CSV: t, referencia, velocidad, error, accion
             linea = "{:.3f},{:.2f},{:.2f},{:.2f},{:.2f}".format(t_estado, w_ref, w, error, u)
             print(linea)
-            lineas.append(linea)
+            if n_reg < N_MAX:
+                reg_t[n_reg] = t_estado
+                reg_ref[n_reg] = w_ref
+                reg_w[n_reg] = w
+                reg_e[n_reg] = error
+                reg_u[n_reg] = u
+                n_reg = n_reg + 1
 
             # Fin de la prueba: se sostuvo la velocidad final por T_FINAL_MS
             t_rampa = (w_inicial - w_final) / DECEL_REF          # duracion de la rampa (s)

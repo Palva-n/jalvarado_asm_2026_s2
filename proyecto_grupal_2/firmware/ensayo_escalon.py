@@ -29,9 +29,14 @@ import array
 # ------------------------------------------------------------------
 MOTOR_PWM = 40              # % de PWM del motor (igual que en el PID)
 ANG_LIBRE = 0               # angulo con la zapata separada
-ANG_CONTACTO = -45          # inicio del frenado fuerte (calibracion con zapata de carton)
-U_BASE = 5                  # punto de operacion: 5 grados mas alla del contacto (-50)
-DELTA_U = 10                # tamano del escalon (grados): u pasa de 5 a 15 (-50 -> -60)
+ANG_CONTACTO = -20          # inicio del frenado (calibracion 29/11: sensor con capacitor,
+                            # brazo del servo reubicado, zapata de espuma)
+U_BASE = 35                 # punto de operacion: 35 grados mas alla del contacto (-55)
+DELTA_U = 20                # tamano del escalon (grados): u pasa de 35 a 55 (-55 -> -75)
+                            # cubre el final de la rampa del PID (~6.2 rad/s, cerca de -73)
+                            # sin acercarse al tope del servo (-90 = pulso de 500 us)
+                            # la goma frena menos por grado, asi que el escalon es mas
+                            # grande para que el cambio (~6 rad/s) supere la oscilacion
 REPETICIONES = 8
 
 T_ESTABILIZAR_MS = 3000     # espera inicial en cada repeticion
