@@ -1,0 +1,3 @@
+pwm,controlador,n,iae,iae_std,rmse,rmse_std,t_frenado,t_frenado_std,oscilacion,oscilacion_std,caida_max,caida_max_std,saturacion,saturacion_std,cv_iae
+50,PIDFF,3,4.3763,0.3176,1.8906,0.1676,1.2783,0.6330,1.1200,0.1889,10.6533,1.2921,1.9992,1.6879,7.26
+53,PIDFF,3,4.5747,0.4612,1.6798,0.3257,2.7780,0.0849,1.3412,0.3100,11.4800,1.0335,1.6445,0.7575,10.08

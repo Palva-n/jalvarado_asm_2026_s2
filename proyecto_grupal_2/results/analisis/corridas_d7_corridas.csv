@@ -1,0 +1,4 @@
+corrida,pwm,controlador,w0,iae,rmse,emax,t_rampa,t_frenado,oscilacion,caida_max,saturacion,final
+1,50,PIDFF,12.120,2.1794,0.4510,1.060,2.829,2.949,0.5109,1.060,3.1,ok
+2,50,PIDFF,11.910,2.1202,0.4456,1.030,2.789,3.149,0.5350,1.030,3.8,ok
+3,50,PIDFF,11.750,2.2202,0.4519,0.830,2.749,2.809,0.4913,0.830,3.8,ok
