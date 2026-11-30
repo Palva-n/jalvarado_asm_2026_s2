@@ -1,0 +1,2 @@
+archivo,repeticiones,du,w0,w_final,K,tau_s,L_s,rmse_ajuste,rmse_validacion
+escalon.csv,8,20,8.230,5.907,-0.1161,0.0760,0.2100,0.1974,0.3177
