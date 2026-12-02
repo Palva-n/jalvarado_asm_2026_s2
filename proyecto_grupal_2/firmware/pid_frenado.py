@@ -36,54 +36,6 @@ PERIODO_MIN_US = 2000       # pulsos mas cortos que esto se toman como rebote
 N_PERIODOS = 6              # se usan los ultimos 6 periodos (numero PAR, ver leer_velocidad)
 TIMEOUT_US = 200_000        # sin pulsos en 200 ms -> disco detenido
 
-# Ganancias del PID
-# 1a version (27/11): SIMC con el modelo del escalon (K = -0.596, tau = 54 ms, L = 114 ms)
-#   -> KP = 0.40, KI = 7.4. En el banco OSCILO: ciclo de ~0.85 s que crecia en
-#   todas las corridas. Ese periodo corresponde a un retardo real del lazo de ~200 ms
-#   (zona muerta del servo, compresion del carton y filtro de mediana a baja velocidad).
-# 2a version: SIMC rehecho con L = 0.2 s y K = 0.7 (tau_c = L):
-#   KP = tau / (|K| * (tau_c + L)) = 0.054 / (0.7 * 0.4) = 0.19 -> 0.2
-#   KI = KP / tau = 0.2 / 0.054 = 3.7 -> 3.6
-#   Margen de fase ~55 grados con L = 0.2 s (antes ~20)
-#   Con carton: IAE 6.24 (PID) vs 9.65 (lazo abierto) a 40 %.
-# 3a version (28/11, zapata de GOMA). Escalon de 20 grados, promedio de 8 reps:
-#   K = -0.314 (rad/s)/grado, tau = 0.100 s, L = 0.090 s (RMSE validacion 0.81)
-#   Con el carton el retardo REAL del lazo fue ~2 veces el del escalon, asi que
-#   se disena para L = 0.2 s (tau_c = L), igual que la version que funciono:
-#   KP = tau / (|K| * (tau_c + L)) = 0.1 / (0.314 * 0.4) = 0.80
-#   KI = KP / tau = 0.80 / 0.1 = 8.0
-#   Margen de fase: 76 grados si L = 0.09 s, 60 grados si L = 0.2 s
-#
-# !! 28/11 en la noche se descubrio que el sensor CONTABA DE MAS (rebote del LM393
-#    sin histeresis: ~1.9 pulsos por ranura). Se arreglo con un capacitor de 100 nF
-#    entre D0 y GND. Todo lo anterior se midio con velocidades ~1.9 veces infladas.
-#
-# 4a version (29/11, sensor arreglado, brazo del servo reubicado, espuma).
-#   Escalon u: 35 -> 55 grados (con contacto en -20), promedio de 8 repeticiones:
-#   K = -0.116 (rad/s)/grado, tau = 0.076 s, L = 0.210 s (RMSE validacion 0.32)
-#   Ahora L > tau. El retardo coincide con lo esperado: filtro de velocidad
-#   (~3 periodos de ranura de ~45 ms) + movimiento del servo + Ts/2.
-#   La calibracion estatica muestra que la pendiente CRECE con el angulo (hasta ~2.5
-#   veces mas cerca de -85), asi que se usa tau_c = 2 L para tener margen:
-#   KP = tau / (|K| * (tau_c + L)) = 0.076 / (0.116 * 0.63) = 1.04 -> 1.0
-#   KI = KP / tau = 1.0 / 0.076 = 13.2 -> 13
-#   Margen de fase 70 grados (GM 4.5) con el K del escalon; 50 grados (GM 2.2)
-#   si la pendiente se duplica.
-#   RESULTADO (corridas_d5): el PI seguia la rampa con ~2.5 rad/s de atraso al
-#   inicio y la prealimentacion oscilaba al final. Causa: la curva del freno es
-#   3 veces mas plana cerca del contacto (0.04 rad/s por grado) que al final
-#   (0.13): con una sola ganancia el lazo era lento al inicio y nervioso al final.
-#
-# 5a version (29/11): LINEALIZACION del actuador. El PI ya no calcula grados:
-#   calcula v = cuanta velocidad quitar (rad/s). La tabla de calibracion convierte
-#   v en grados (inversa de la curva estatica). Visto desde el PI, la planta queda
-#   con ganancia casi constante en todo el recorrido:
-#     K_lin = K_dinamico / pendiente_estatica = 0.116 / 0.0925 = 1.25 (rad/s)/(rad/s)
-#   (pendiente estatica entre -55 y -75 grados, el mismo tramo del escalon)
-#   SIMC con tau = 0.076 s, L = 0.21 s, tau_c = L:
-#     KP = tau / (K_lin * (tau_c + L)) = 0.076 / (1.25 * 0.42) = 0.145 -> 0.15
-#     KI = KP / tau = 0.15 / 0.076 = 2.0
-#   Margen de fase 60 grados, margen de ganancia 3.
 KP = 0.15
 KI = 2.0
 # Estudio de KD (requisito 2.5 del enunciado: demostrar el estudio de los 3 terminos).
